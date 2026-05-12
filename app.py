@@ -5252,6 +5252,7 @@ def scrape_dataforseo(
     city: str,
     niche: str,
     max_businesses: int | None,
+    maps_depth: int = 100,
     progress_callback=None,
     status_callback=None,
     dataforseo_location_name: str,
@@ -5281,7 +5282,7 @@ def scrape_dataforseo(
         keyword=keyword,
         location_name=dataforseo_location_name,
         language_code="en",
-        depth=100,
+        depth=maps_depth,
     )
     _log.info("maps_search returned %d places for '%s'", len(places), keyword)
 
@@ -5307,10 +5308,12 @@ def scrape_dataforseo(
     _log.info("Filtering: %d passed, %d no reviews, %d outside %d-%d range, %d failed hours filter",
               len(filtered_places), skipped_no_reviews, skipped_review_range, MIN_REVIEWS, MAX_REVIEWS, skipped_hours)
 
-    # Cap how many businesses we ever send to Reviews API to keep credit usage predictable.
-    effective_max = max_businesses if max_businesses is not None else 50
-    places = filtered_places[:effective_max]
-    _log.info("Processing %d businesses (cap=%s)", len(places), effective_max)
+    if max_businesses is None:
+        places = filtered_places
+        _log.info("Processing all %d filtered businesses (no cap)", len(places))
+    else:
+        places = filtered_places[:max_businesses]
+        _log.info("Processing %d businesses (cap=%d)", len(places), max_businesses)
 
     results: list[dict] = []
     rows_for_owner: list[tuple[int, str]] = []
@@ -5850,7 +5853,7 @@ def render_review_training_page() -> None:
 
         st.markdown("---")
         city = st.text_input("City (trainer)", value="Seattle", key="trainer_city")
-        niche = st.selectbox("Niche (trainer)", options=NICHES, key="trainer_niche")
+        niche = st.text_input("Niche (trainer)", value="plumber", key="trainer_niche")
         max_pages = st.slider("Max pages (trainer)", 1, 10, 2, key="trainer_max_pages")
         trainer_chunk_size = st.slider("Listings per chunk", 1, 20, 5, key="trainer_chunk_size")
         show_browser = st.checkbox("Show browser window (trainer)", value=False, key="trainer_show_browser")
@@ -6467,29 +6470,23 @@ from pathlib import Path
 
 
 def _inject_tel_patch(tel_to_website: dict[str, str]) -> None:
-    """Inject JS that patches window.open for tel: links + maps phone→website."""
+    """Inject JS that patches window.open for tel: links + opens associated website in background."""
     import json
     import streamlit.components.v1 as components
     mapping_json = json.dumps(tel_to_website)
     components.html(
         f"""<script>
         var w = window.parent;
-        // Always update the mapping (data changes between reruns)
         w._telToWebsite = {mapping_json};
-        console.log('[TEL PATCH] mapping updated:', Object.keys(w._telToWebsite).length, 'entries', w._telToWebsite);
-        // Re-patch every time (Streamlit reruns may reset window.open)
         if(!w._origWindowOpen) w._origWindowOpen = w.open.bind(w);
         w.open = function(url){{
-            console.log('[TEL PATCH] window.open called with:', url);
             if(url && typeof url === 'string' && url.startsWith('tel:')){{
-                console.log('[TEL PATCH] intercepted tel:', url);
                 var f = w.document.createElement('iframe');
                 f.style.display = 'none';
                 f.src = url;
                 w.document.body.appendChild(f);
                 setTimeout(function(){{ w.document.body.removeChild(f); }}, 2000);
                 var site = w._telToWebsite[url];
-                console.log('[TEL PATCH] website lookup:', site);
                 if(site){{
                     var bg = w._origWindowOpen(site, '_blank');
                     try {{ bg.blur(); }} catch(e){{}}
@@ -6515,6 +6512,76 @@ def _inject_saas_theme() -> None:
         return
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
     # tel: patch is injected per-table (needs phone→website mapping from data)
+
+
+# ---------------------------------------------------------------------------
+# Lead table helpers
+# ---------------------------------------------------------------------------
+
+def _maps_url_for(row: dict) -> str:
+    from urllib.parse import quote_plus
+    pid = (row.get("place_id") or "").strip()
+    if pid:
+        return f"https://www.google.com/maps/place/?q=place_id:{pid}"
+    q = " ".join(filter(None, [
+        str(row.get("business_name") or "").strip(),
+        str(row.get("address") or "").strip(),
+    ]))
+    return f"https://www.google.com/maps/search/?api=1&query={quote_plus(q)}"
+
+
+def _lead_label(row: dict) -> str:
+    owner = str(row.get("owner_name") or "").strip()
+    biz = str(row.get("business_name") or "").strip()
+    if owner and owner.lower() not in ("unknown", "none", "null", ""):
+        return f"{owner} – {biz}"
+    return biz
+
+
+def _normalize_website(val: str) -> str:
+    v = val.strip()
+    if not v or v.lower() in ("not listed", "none", "null", ""):
+        return ""
+    if not v.startswith(("http://", "https://")):
+        v = "https://" + v.lstrip("/")
+    return v
+
+
+def _normalize_phone_display(val: str) -> str:
+    v = str(val or "").strip()
+    return v if v and v.lower() not in ("not listed", "none", "null", "") else ""
+
+
+def _fmt_phone_us(raw: str) -> str:
+    """Format a raw phone string as (xxx) xxx-xxxx. Falls back to raw if not 10 digits."""
+    digits = "".join(ch for ch in (raw or "") if ch.isdigit())
+    if len(digits) == 11 and digits[0] == "1":
+        digits = digits[1:]
+    if len(digits) == 10:
+        return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+    return raw
+
+
+_LEAD_STATUS_OPTIONS = ["New", "Called", "No Answer", "Answered", "Interested", "Not Interested"]
+
+
+def _render_open_details_block(row: dict, city_for_location: str, niche_for_industry: str) -> None:
+    """Render a copy-paste-friendly block for a single lead. st.code gives a native copy button."""
+    lead = _lead_label(row)
+    maps_url = _maps_url_for(row)
+    phone = _fmt_phone_us(_normalize_phone_display(str(row.get("phone") or ""))) or "—"
+    website = _normalize_website(str(row.get("website") or "")) or "—"
+    location = (city_for_location or "").strip() or "—"
+    industry = (niche_for_industry or "").strip() or "—"
+    block = (
+        f"Lead: {lead}\n"
+        f"Google Maps: {maps_url}\n"
+        f"Phone: {phone}\n"
+        f"Website: {website}\n"
+        f"Location: {location}\n"
+        f"Industry: {industry}"
+    )
+    st.code(block, language=None)
 
 
 def main():
@@ -6569,7 +6636,7 @@ def main():
         # --- Search section ---
         st.markdown("<div class='solo-sidebar-section-label'>SEARCH</div>", unsafe_allow_html=True)
         city = st.text_input("City", value="Dallas", key="city")
-        niche = st.selectbox("Business type / Niche", options=NICHES, key="niche")
+        niche = st.text_input("Business type / Niche", value="plumber", key="niche")
         target_leads = st.slider(
             "Target qualified leads",
             min_value=1,
@@ -6628,16 +6695,34 @@ def main():
         # --- Action ---
         st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
         start_clicked = st.button("Start Scraping", type="primary", use_container_width=True)
+        scrape_all_clicked = st.button(
+            "Scrape entire city",
+            use_container_width=True,
+            help=(
+                "Pull every business Google Maps will return for this niche + city — "
+                "no page or target-leads caps. Takes much longer (5–30 min) and uses more "
+                "DataForSEO credits if that mode is on. Solo-owner filter still applies."
+            ),
+        )
+
+        # --- Display options ---
+        st.markdown("<div class='solo-sidebar-section-label'>DISPLAY</div>", unsafe_allow_html=True)
+        show_phone_numbers = st.checkbox(
+            "Show phone numbers",
+            value=False,
+            help="Display the actual phone number in the table instead of a Call link. The dialer is not triggered; only the website opens when you click on a row.",
+            key="show_phone_numbers",
+        )
 
         # --- Database stats ---
         st.markdown("<div class='solo-sidebar-section-label'>DATABASE</div>", unsafe_allow_html=True)
         _stats = get_lead_stats(st.session_state.db_conn)
         st.markdown(
-            f"<div style='font-size:0.8rem; color:#706C68; line-height:1.8;'>"
-            f"<span style='color:#A8A4A0;'>{_stats['total']}</span> total leads<br>"
-            f"<span style='color:#A8A4A0;'>{_stats['qualified']}</span> qualified<br>"
-            f"<span style='color:#A8A4A0;'>{_stats['called']}</span> contacted<br>"
-            f"<span style='color:#D4A574;'>{_stats['interested']}</span> interested"
+            f"<div style='font-size:0.8rem; color:#6B7280; line-height:1.8;'>"
+            f"<span style='color:#374151;'>{_stats['total']}</span> total leads<br>"
+            f"<span style='color:#374151;'>{_stats['qualified']}</span> qualified<br>"
+            f"<span style='color:#374151;'>{_stats['called']}</span> contacted<br>"
+            f"<span style='color:#2563EB;'>{_stats['interested']}</span> interested"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -6655,7 +6740,7 @@ def main():
 
     if show_history:
         st.session_state.show_history = True
-    if st.session_state.show_history and not start_clicked:
+    if st.session_state.show_history and not start_clicked and not scrape_all_clicked:
         _all_leads = get_all_leads(st.session_state.db_conn)
         if not _all_leads:
             st.markdown(
@@ -6673,45 +6758,7 @@ def main():
                 "</div>",
                 unsafe_allow_html=True,
             )
-            _STATUS_OPTIONS_HIST = ["New", "Called", "No Answer", "Answered", "Interested", "Not Interested"]
             _hist_df = pd.DataFrame(_all_leads)
-            _hist_display_cols = ["business_name", "phone", "website", "owner_name",
-                                  "confidence_score", "search_city", "search_niche", "status", "notes"]
-            for c in _hist_display_cols:
-                if c not in _hist_df.columns:
-                    _hist_df[c] = ""
-            _hist_ids = _hist_df["id"].tolist()
-            _hist_old_status = _hist_df["status"].tolist()
-            _hist_old_notes = _hist_df["notes"].tolist()
-            _hist_show = _hist_df[_hist_display_cols].copy()
-
-            # Normalize phone to tel: URLs and website to http URLs
-            if "phone" in _hist_show.columns:
-                _hp = []
-                for val in _hist_show["phone"].astype(str).tolist():
-                    v = val.strip()
-                    if not v or v.lower() in ("not listed", "none", "null", ""):
-                        _hp.append("")
-                        continue
-                    digits = "".join(ch for ch in v if ch.isdigit())
-                    if not digits:
-                        _hp.append("")
-                        continue
-                    if len(digits) == 10:
-                        digits = "1" + digits
-                    _hp.append(f"tel:+{digits}")
-                _hist_show["phone"] = _hp
-            if "website" in _hist_show.columns:
-                _hw = []
-                for val in _hist_show["website"].astype(str).tolist():
-                    v = val.strip()
-                    if not v or v.lower() in ("not listed", "none", "null", ""):
-                        _hw.append("")
-                        continue
-                    if not v.startswith(("http://", "https://")):
-                        v = "https://" + v.lstrip("/")
-                    _hw.append(v)
-                _hist_show["website"] = _hw
 
             # KPI row
             _hcol1, _hcol2, _hcol3, _hcol4 = st.columns(4)
@@ -6724,45 +6771,141 @@ def main():
             with _hcol4:
                 st.metric("Interested", sum(1 for r in _all_leads if r.get("status") == "Interested"))
 
-            # Inject tel: patch with phone→website mapping
-            _hist_tel_map = {}
-            if "phone" in _hist_show.columns and "website" in _hist_show.columns:
-                for _, _hr in _hist_show.iterrows():
-                    _hp = str(_hr.get("phone", "")).strip()
-                    _hw = str(_hr.get("website", "")).strip()
-                    if _hp and _hw and _hp.startswith("tel:"):
-                        _hist_tel_map[_hp] = _hw
-            _inject_tel_patch(_hist_tel_map)
+            # Build history display DataFrame — filter to qualified leads only
+            # (matches the main Results table: solo + confidence >= MIN_CONFIDENCE
+            # + valid owner). KPIs above and the CSV download still cover every
+            # row in the DB.
+            _hist_leads = []
+            _hist_ids = []
+            _hist_old_status = []
+            _hist_source_rows = []
+            _hist_tel_web = {}
+            for _r in _all_leads:
+                if not is_qualified_lead_row(_r):
+                    continue
+                _hid = int(_r.get("id") or 0)
+                if not _hid:
+                    continue
+                _hphone_raw = _normalize_phone_display(str(_r.get("phone") or ""))
+                _hdigits = "".join(ch for ch in _hphone_raw if ch.isdigit())
+                if len(_hdigits) == 10:
+                    _hdigits = "1" + _hdigits
+                _htel_base = f"tel:+{_hdigits}" if _hdigits else ""
+                _hsite = _normalize_website(str(_r.get("website") or ""))
+                _hphone_cell = _fmt_phone_us(_hphone_raw) if show_phone_numbers else _htel_base
+                if _htel_base and _hsite and not show_phone_numbers:
+                    _hist_tel_web[_htel_base] = _hsite
+                _hmaps = _maps_url_for(_r)
+                _hstatus = str(_r.get("status") or "New")
+                _hist_leads.append({
+                    "Lead": _lead_label(_r),
+                    "owner_name": str(_r.get("owner_name") or ""),
+                    "maps": _hmaps,
+                    "phone": _hphone_cell,
+                    "website": _hsite,
+                    "confidence_score": float(_r.get("confidence_score") or 0),
+                    "num_reviews": int(_r.get("num_reviews") or 0),
+                    "search_city": str(_r.get("search_city") or ""),
+                    "search_niche": str(_r.get("search_niche") or ""),
+                    "Called?": _hstatus != "New",
+                    "Show ▼": False,
+                    "_db_id": _hid,
+                })
+                _hist_ids.append(_hid)
+                _hist_old_status.append(_hstatus)
+                _hist_source_rows.append(_r)
 
-            _hist_edited = st.data_editor(
-                _hist_show,
-                use_container_width=True,
-                height=500,
-                num_rows="fixed",
-                disabled=["business_name", "phone", "website", "owner_name",
-                          "confidence_score", "search_city", "search_niche"],
-                column_config={
-                    "phone": st.column_config.LinkColumn("Phone", display_text="Call"),
-                    "website": st.column_config.LinkColumn("Website", display_text="Open"),
-                    "status": st.column_config.SelectboxColumn("Status", options=_STATUS_OPTIONS_HIST, default="New", width="small"),
-                    "notes": st.column_config.TextColumn("Notes", width="medium"),
-                    "business_name": st.column_config.TextColumn("Business", width="medium"),
-                    "confidence_score": st.column_config.NumberColumn("Confidence", format="%.2f"),
-                    "search_city": st.column_config.TextColumn("City", width="small"),
-                    "search_niche": st.column_config.TextColumn("Niche", width="small"),
-                },
-                key="history_editor",
+            if not show_phone_numbers:
+                _inject_tel_patch(_hist_tel_web)
+
+            _phone_col_cfg = (
+                st.column_config.TextColumn("Phone")
+                if show_phone_numbers
+                else st.column_config.LinkColumn("Phone", display_text="Call")
             )
-            # Save edits
-            if _hist_edited is not None:
-                for i in range(len(_hist_edited)):
-                    db_id = _hist_ids[i] if i < len(_hist_ids) else 0
-                    if not db_id:
-                        continue
-                    ns = str(_hist_edited.iloc[i].get("status", "New"))
-                    nn = str(_hist_edited.iloc[i].get("notes", ""))
-                    if ns != (_hist_old_status[i] or "New") or nn != (_hist_old_notes[i] or ""):
-                        update_lead_tracking(st.session_state.db_conn, db_id, ns, nn)
+            # Stash everything the fragment needs in session_state so it can
+            # rerun in isolation without re-executing the whole page.
+            st.session_state["_hist_ids_map"] = list(_hist_ids)
+            st.session_state["_hist_source_rows"] = list(_hist_source_rows)
+            st.session_state["_hist_phone_col_cfg"] = _phone_col_cfg
+
+            _hist_signature = tuple((row["_db_id"], row["Called?"]) for row in _hist_leads)
+            if (
+                "_hist_df_cache" not in st.session_state
+                or st.session_state.get("_hist_df_sig") != _hist_signature
+            ):
+                st.session_state["_hist_df_cache"] = (
+                    pd.DataFrame(_hist_leads).drop(columns=["_db_id"], errors="ignore")
+                )
+                st.session_state["_hist_df_sig"] = _hist_signature
+
+            @st.fragment
+            def _render_history_table():
+                ids_map = st.session_state.get("_hist_ids_map") or []
+                src_rows = st.session_state.get("_hist_source_rows") or []
+                phone_cfg = st.session_state.get("_hist_phone_col_cfg")
+                df = st.session_state.get("_hist_df_cache")
+
+                def _on_history_edit():
+                    diff = st.session_state.get("history_editor", {}) or {}
+                    edits = diff.get("edited_rows", {}) if isinstance(diff, dict) else {}
+                    for idx, changes in edits.items():
+                        if "Called?" not in changes:
+                            continue
+                        try:
+                            i = int(idx)
+                        except (TypeError, ValueError):
+                            continue
+                        if i < 0 or i >= len(ids_map):
+                            continue
+                        dbid = ids_map[i]
+                        if not dbid:
+                            continue
+                        new_status = "Called" if bool(changes["Called?"]) else "New"
+                        try:
+                            update_lead_tracking(st.session_state.db_conn, dbid, new_status, "")
+                        except Exception:
+                            pass
+
+                edited = st.data_editor(
+                    df,
+                    use_container_width=True,
+                    height=400,
+                    num_rows="fixed",
+                    disabled=["Lead", "owner_name", "maps", "phone", "website", "confidence_score", "num_reviews",
+                              "search_city", "search_niche"],
+                    column_config={
+                        "Lead": st.column_config.TextColumn("Lead"),
+                        "owner_name": st.column_config.TextColumn("Owner"),
+                        "maps": st.column_config.LinkColumn("Maps", display_text="📍 Open"),
+                        "phone": phone_cfg,
+                        "website": st.column_config.LinkColumn("Website", display_text="Open"),
+                        "confidence_score": st.column_config.NumberColumn("Confidence", format="%.2f"),
+                        "num_reviews": st.column_config.NumberColumn("Reviews"),
+                        "search_city": st.column_config.TextColumn("City"),
+                        "search_niche": st.column_config.TextColumn("Niche"),
+                        "Called?": st.column_config.CheckboxColumn(
+                            "Called?",
+                            default=False,
+                            help="Tick after you've called this lead.",
+                        ),
+                        "Show ▼": st.column_config.CheckboxColumn("Show ▼", default=False),
+                    },
+                    key="history_editor",
+                    on_change=_on_history_edit,
+                )
+
+                if edited is not None:
+                    for _hi in range(len(edited)):
+                        if bool(edited.iloc[_hi].get("Show ▼", False)):
+                            _src = src_rows[_hi]
+                            _render_open_details_block(
+                                _src,
+                                city_for_location=str(_src.get("search_city") or ""),
+                                niche_for_industry=str(_src.get("search_niche") or ""),
+                            )
+
+            _render_history_table()
 
             # Download all leads
             _dl_df = _hist_df[["business_name", "address", "phone", "website", "owner_name",
@@ -6792,7 +6935,8 @@ def main():
             return f"Confidence below threshold ({conf:.2f} < {MIN_CONFIDENCE:.2f})"
         return "Qualified lead"
 
-    if start_clicked:
+    if start_clicked or scrape_all_clicked:
+        entire_city = bool(scrape_all_clicked)
         st.session_state.last_error = None
         st.session_state.show_history = False
         # Run scraper on MAIN THREAD (required: Playwright/asyncio subprocess fails in a thread on Windows)
@@ -6801,7 +6945,10 @@ def main():
         table_placeholder = st.empty()
 
         progress_placeholder.progress(0, text="Starting...")
-        status_placeholder.info("Launching browser (a few seconds is normal). Then scraping — keep this tab open for 2–10 min.")
+        if entire_city:
+            status_placeholder.info("Scraping entire city — no caps applied. This can take 5–30 min. Keep this tab open.")
+        else:
+            status_placeholder.info("Launching browser (a few seconds is normal). Then scraping — keep this tab open for 2–10 min.")
 
         def set_progress(pct, msg=None):
             progress_placeholder.progress(min(1.0, max(0.0, pct)), text=msg)
@@ -6824,23 +6971,30 @@ def main():
             st.stop()
 
         try:
-            # Decide how many businesses to process.
-            # - In debug mode we honor the explicit cap.
-            # - Otherwise we scale with the target number of qualified leads so we
-            #   don't over-scrape thousands of listings when you only need a few.
-            if debug_mode:
+            if entire_city:
+                effective_max = None
+                max_pages_used = 30
+                target_leads_used = None
+                maps_depth_used = 700
+            elif debug_mode:
                 effective_max = debug_max_businesses
+                max_pages_used = max_pages
+                target_leads_used = int(target_leads)
+                maps_depth_used = 100
             else:
-                # Heuristic: process up to ~6x the desired leads, with sane bounds.
                 multiplier = 6
                 upper_cap = 60
                 effective_max = max(target_leads * multiplier, target_leads + 2)
                 effective_max = min(effective_max, upper_cap)
+                max_pages_used = max_pages
+                target_leads_used = int(target_leads)
+                maps_depth_used = 100
             if use_dataforseo:
                 rows = scrape_dataforseo(
                     city=city,
                     niche=niche,
                     max_businesses=effective_max,
+                    maps_depth=maps_depth_used,
                     progress_callback=set_progress,
                     status_callback=set_status,
                     dataforseo_location_name=dataforseo_location_name,
@@ -6851,13 +7005,13 @@ def main():
                 rows = scrape_google_maps(
                     city=city,
                     niche=niche,
-                    max_pages=max_pages,
+                    max_pages=max_pages_used,
                     progress_callback=set_progress,
                     status_callback=set_status,
                     table_callback=None,
                     headless=not show_browser,
                     max_businesses=effective_max,
-                    target_leads=int(target_leads),
+                    target_leads=target_leads_used,
                 )
 
             if not rows:
@@ -6913,7 +7067,7 @@ def main():
                     progress_placeholder.empty()
                     _db_msg = f" ({new_count} new, {updated_count} updated)" if updated_count else ""
                     status_placeholder.success(
-                        f"Done! Found {len(df)} qualified leads (target was {target_leads}).{_db_msg} Saved to database."
+                        f"Done! Found {len(df)} qualified leads{'' if entire_city else f' (target was {target_leads})'}.{_db_msg} Saved to database."
                     )
                     table_placeholder.empty()
                 # Do NOT rerun: fall through and render results section below
@@ -6961,114 +7115,145 @@ def main():
             "</div>",
             unsafe_allow_html=True,
         )
-        # Build display DataFrame with call tracking columns
-        df_display = df.copy()
+        # Build Results display DataFrame
+        from leads_db import _extract_place_id as _epid
+        _res_leads = []
+        _res_ids = []
+        _res_old_status = []
+        _res_source_rows = []
+        _res_tel_web = {}
+        for r in raw_rows:
+            if not is_qualified_lead_row(r):
+                continue
+            _rid = int(r.get("_db_id") or 0)
+            if not _rid:
+                continue
+            _rphone_raw = _normalize_phone_display(str(r.get("phone") or ""))
+            _rdigits = "".join(ch for ch in _rphone_raw if ch.isdigit())
+            if len(_rdigits) == 10:
+                _rdigits = "1" + _rdigits
+            _rtel_base = f"tel:+{_rdigits}" if _rdigits else ""
+            _rsite = _normalize_website(str(r.get("website") or ""))
+            _rphone_cell = _fmt_phone_us(_rphone_raw) if show_phone_numbers else _rtel_base
+            if _rtel_base and _rsite and not show_phone_numbers:
+                _res_tel_web[_rtel_base] = _rsite
+            _rmaps = _maps_url_for({
+                "place_id": _epid(r),
+                "business_name": r.get("business_name", ""),
+                "address": r.get("address", ""),
+            })
+            _rstatus = str(r.get("_db_status") or "New")
+            _res_leads.append({
+                "Lead": _lead_label(r),
+                "owner_name": str(r.get("owner_name") or ""),
+                "maps": _rmaps,
+                "phone": _rphone_cell,
+                "website": _rsite,
+                "confidence_score": float(r.get("confidence_score") or 0),
+                "num_reviews": int(r.get("num_reviews") or 0),
+                "Called?": _rstatus != "New",
+                "Show ▼": False,
+                "_db_id": _rid,
+            })
+            _res_ids.append(_rid)
+            _res_old_status.append(_rstatus)
+            _res_source_rows.append(r)
 
-        # Add call tracking columns from DB data stored on raw_rows
-        _status_list = []
-        _notes_list = []
-        _db_ids = []
-        for i in range(len(df_display)):
-            # Match by business_name to find the raw_row
-            bname = str(df_display.iloc[i].get("business_name", ""))
-            matched_row = next((r for r in raw_rows if r.get("business_name") == bname), None)
-            if matched_row:
-                _status_list.append(matched_row.get("_db_status", "New"))
-                _notes_list.append(matched_row.get("_db_notes", ""))
-                _db_ids.append(matched_row.get("_db_id", 0))
-            else:
-                _status_list.append("New")
-                _notes_list.append("")
-                _db_ids.append(0)
-        df_display["Status"] = _status_list
-        df_display["Notes"] = _notes_list
-        df_display["_db_id"] = _db_ids
+        if not show_phone_numbers:
+            _inject_tel_patch(_res_tel_web)
 
-        # Normalize phone into tel: URLs and website into http URLs
-        try:
-            if "phone" in df_display.columns:
-                norm_phones: list[str] = []
-                for val in df_display["phone"].astype(str).tolist():
-                    v = val.strip()
-                    if not v or v.lower() in ("not listed", "none", "null"):
-                        norm_phones.append("")
-                        continue
-                    digits = "".join(ch for ch in v if ch.isdigit())
-                    if not digits:
-                        norm_phones.append("")
-                        continue
-                    if len(digits) == 10:
-                        digits = "1" + digits
-                    norm_phones.append(f"tel:+{digits}")
-                df_display["phone"] = norm_phones
-            if "website" in df_display.columns:
-                norm_sites: list[str] = []
-                for val in df_display["website"].astype(str).tolist():
-                    v = val.strip()
-                    if not v or v.lower() in ("not listed", "none", "null"):
-                        norm_sites.append("")
-                        continue
-                    if not v.startswith(("http://", "https://")):
-                        v = "https://" + v.lstrip("/")
-                    norm_sites.append(v)
-                df_display["website"] = norm_sites
-        except Exception:
-            pass
-
-        _STATUS_OPTIONS = ["New", "Called", "No Answer", "Answered", "Interested", "Not Interested"]
-
-        # Inject tel: patch with phone→website mapping
-        _tel_web_map = {}
-        if "phone" in df_display.columns and "website" in df_display.columns:
-            for _, row in df_display.iterrows():
-                p = str(row.get("phone", "")).strip()
-                w = str(row.get("website", "")).strip()
-                if p and w and p.startswith("tel:"):
-                    _tel_web_map[p] = w
-        _inject_tel_patch(_tel_web_map)
-
-        edited_df = st.data_editor(
-            df_display.drop(columns=["_db_id"], errors="ignore"),
-            use_container_width=True,
-            height=450,
-            num_rows="fixed",
-            disabled=["business_name", "phone", "website", "owner_name", "confidence_score", "num_reviews", "reject_reason", "source"],
-            column_config={
-                "phone": st.column_config.LinkColumn("Phone", display_text="Call"),
-                "website": st.column_config.LinkColumn("Website", display_text="Open"),
-                "Status": st.column_config.SelectboxColumn(
-                    "Status",
-                    options=_STATUS_OPTIONS,
-                    default="New",
-                    width="small",
-                ),
-                "Notes": st.column_config.TextColumn(
-                    "Notes",
-                    width="medium",
-                ),
-                "confidence_score": st.column_config.NumberColumn("Confidence", format="%.2f"),
-                "business_name": st.column_config.TextColumn("Business", width="medium"),
-            },
-            key="leads_editor",
+        _res_phone_col_cfg = (
+            st.column_config.TextColumn("Phone")
+            if show_phone_numbers
+            else st.column_config.LinkColumn("Phone", display_text="Call")
         )
+        st.session_state["_res_ids_map"] = list(_res_ids)
+        st.session_state["_res_source_rows"] = list(_res_source_rows)
+        st.session_state["_res_phone_col_cfg"] = _res_phone_col_cfg
+        st.session_state["_res_city"] = city
+        st.session_state["_res_niche"] = niche
 
-        # Persist edits back to DB
-        if edited_df is not None:
-            for i in range(len(edited_df)):
-                db_id = _db_ids[i] if i < len(_db_ids) else 0
-                if not db_id:
-                    continue
-                new_status = str(edited_df.iloc[i].get("Status", "New"))
-                new_notes = str(edited_df.iloc[i].get("Notes", ""))
-                old_status = _status_list[i] if i < len(_status_list) else "New"
-                old_notes = _notes_list[i] if i < len(_notes_list) else ""
-                if new_status != old_status or new_notes != old_notes:
-                    update_lead_tracking(st.session_state.db_conn, db_id, new_status, new_notes)
-                    # Update raw_rows so next rerun reflects changes
-                    matched = next((r for r in raw_rows if r.get("_db_id") == db_id), None)
-                    if matched:
-                        matched["_db_status"] = new_status
-                        matched["_db_notes"] = new_notes
+        _res_signature = tuple((row["_db_id"], row["Called?"]) for row in _res_leads)
+        if (
+            "_res_df_cache" not in st.session_state
+            or st.session_state.get("_res_df_sig") != _res_signature
+        ):
+            st.session_state["_res_df_cache"] = (
+                pd.DataFrame(_res_leads).drop(columns=["_db_id"], errors="ignore")
+            )
+            st.session_state["_res_df_sig"] = _res_signature
+
+        @st.fragment
+        def _render_results_table():
+            ids_map = st.session_state.get("_res_ids_map") or []
+            src_rows = st.session_state.get("_res_source_rows") or []
+            phone_cfg = st.session_state.get("_res_phone_col_cfg")
+            df = st.session_state.get("_res_df_cache")
+            _city = st.session_state.get("_res_city", "")
+            _niche = st.session_state.get("_res_niche", "")
+
+            def _on_results_edit():
+                diff = st.session_state.get("leads_editor", {}) or {}
+                edits = diff.get("edited_rows", {}) if isinstance(diff, dict) else {}
+                raw = st.session_state.get("raw_rows") or []
+                for idx, changes in edits.items():
+                    if "Called?" not in changes:
+                        continue
+                    try:
+                        i = int(idx)
+                    except (TypeError, ValueError):
+                        continue
+                    if i < 0 or i >= len(ids_map):
+                        continue
+                    dbid = ids_map[i]
+                    if not dbid:
+                        continue
+                    new_status = "Called" if bool(changes["Called?"]) else "New"
+                    try:
+                        update_lead_tracking(st.session_state.db_conn, dbid, new_status, "")
+                    except Exception:
+                        pass
+                    for _rr in raw:
+                        if int(_rr.get("_db_id") or 0) == dbid:
+                            _rr["_db_status"] = new_status
+                            break
+
+            edited = st.data_editor(
+                df,
+                use_container_width=True,
+                height=650,
+                num_rows="fixed",
+                disabled=["Lead", "owner_name", "maps", "phone", "website", "confidence_score", "num_reviews"],
+                column_config={
+                    "Lead": st.column_config.TextColumn("Lead"),
+                    "owner_name": st.column_config.TextColumn("Owner"),
+                    "maps": st.column_config.LinkColumn("Maps", display_text="📍 Open"),
+                    "phone": phone_cfg,
+                    "website": st.column_config.LinkColumn("Website", display_text="Open"),
+                    "confidence_score": st.column_config.NumberColumn("Confidence", format="%.2f"),
+                    "num_reviews": st.column_config.NumberColumn("Reviews"),
+                    "Called?": st.column_config.CheckboxColumn(
+                        "Called?",
+                        default=False,
+                        help="Tick after you've called this lead.",
+                    ),
+                    "Show ▼": st.column_config.CheckboxColumn("Show ▼", default=False),
+                },
+                key="leads_editor",
+                on_change=_on_results_edit,
+            )
+
+            if edited is not None:
+                for _ri in range(len(edited)):
+                    if bool(edited.iloc[_ri].get("Show ▼", False)):
+                        _rsrc = src_rows[_ri]
+                        _render_open_details_block(
+                            _rsrc,
+                            city_for_location=_city,
+                            niche_for_industry=_niche,
+                        )
+
+        _render_results_table()
 
         # --- Downloads ---
         solo_rows = [r for r in raw_rows if is_qualified_lead_row(r)]
